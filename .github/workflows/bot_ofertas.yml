@@ -26,8 +26,8 @@ jobs:
     - name: Executar Bot
       env:
         TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+        USER_ID: ${{ secrets.USER_ID }}
         CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
-        ML_AFFILIATE_CODE: ${{ secrets.ML_AFFILIATE_CODE }}
         AMAZON_AFFILIATE_TAG: ${{ secrets.AMAZON_AFFILIATE_TAG }}
       run: |
         python bot_ofertas.py
