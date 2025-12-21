@@ -6,227 +6,293 @@ import asyncio
 import random
 import time
 from datetime import datetime
+import re
 import json
 
 # Configurações
 TELEGRAM_TOKEN = os.environ.get('TELEGRAM_TOKEN')
-USER_ID = os.environ.get('USER_ID')  # Seu ID pessoal no Telegram
+USER_ID = os.environ.get('USER_ID')
 AMAZON_AFFILIATE_TAG = os.environ.get('AMAZON_AFFILIATE_TAG')
 
-# Headers para evitar bloqueios
+# Headers mais completos para evitar detecção
 HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-    'Accept-Language': 'pt-BR,pt;q=0.9',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+    'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.8',
+    'Accept-Encoding': 'gzip, deflate, br',
+    'DNT': '1',
+    'Connection': 'keep-alive',
+    'Upgrade-Insecure-Requests': '1',
+    'Cache-Control': 'max-age=0'
 }
 
-async def buscar_ofertas_mercado_livre():
-    """Busca ofertas com desconto no Mercado Livre e retorna informações para avaliação"""
-    ofertas = []
-    
-    categorias_busca = [
-        'eletronicos',
-        'celulares',
-        'informatica',
-        'casa-moveis-decoracao',
-        'ferramentas',
-        'games'
-    ]
-    
-    for categoria in categorias_busca:
-        url = f'https://www.mercadolivre.com.br/ofertas#c_id=/home/promotions-recommendations/element&c_uid={categoria}'
-        
+def fazer_requisicao(url, tentativas=3):
+    """Faz requisição com retry e tratamento de erro"""
+    for i in range(tentativas):
         try:
-            response = requests.get(url, headers=HEADERS, timeout=10)
+            session = requests.Session()
+            response = session.get(url, headers=HEADERS, timeout=15)
             if response.status_code == 200:
-                soup = BeautifulSoup(response.content, 'html.parser')
-                
-                # Buscar produtos com desconto significativo
-                produtos = soup.find_all('div', class_='promotion-item__container')[:3]
-                
-                for produto in produtos:
-                    try:
-                        titulo_elem = produto.find('p', class_='promotion-item__title')
-                        preco_elem = produto.find('span', class_='andes-money-amount__fraction')
-                        preco_original_elem = produto.find('s', class_='andes-money-amount')
-                        desconto_elem = produto.find('span', class_='promotion-item__discount')
-                        link_elem = produto.find('a', href=True)
-                        
-                        if titulo_elem and preco_elem and desconto_elem:
-                            titulo = titulo_elem.text.strip()
-                            preco_atual = preco_elem.text.strip()
-                            desconto = desconto_elem.text.strip()
-                            
-                            # Extrair apenas números do desconto
-                            desconto_num = int(''.join(filter(str.isdigit, desconto)))
-                            
-                            # Só incluir ofertas com desconto maior que 20%
-                            if desconto_num >= 20:
-                                link_produto = link_elem['href'] if link_elem else 'Link não disponível'
-                                
-                                # Limpar link de parâmetros de rastreamento
-                                if '?' in link_produto:
-                                    link_produto = link_produto.split('?')[0]
-                                
-                                ofertas.append({
-                                    'titulo': titulo[:100],
-                                    'preco_atual': f'R$ {preco_atual}',
-                                    'preco_original': preco_original_elem.text.strip() if preco_original_elem else 'N/A',
-                                    'desconto': desconto,
-                                    'desconto_num': desconto_num,
-                                    'link': link_produto,
-                                    'loja': 'Mercado Livre',
-                                    'categoria': categoria.replace('-', ' ').title()
-                                })
-                    except Exception as e:
-                        continue
-                
-            time.sleep(random.uniform(2, 4))
-            
+                return response
+            print(f"Resposta {response.status_code} para {url}")
         except Exception as e:
-            print(f"Erro ao buscar categoria {categoria}: {e}")
-    
-    # Ordenar por maior desconto
-    ofertas.sort(key=lambda x: x['desconto_num'], reverse=True)
-    return ofertas[:10]
+            print(f"Erro na tentativa {i+1}: {e}")
+            time.sleep(random.uniform(2, 5))
+    return None
 
-async def buscar_ofertas_amazon():
-    """Busca ofertas na Amazon e prepara links com tag de afiliado"""
+async def buscar_ofertas_mercado_livre_melhorado():
+    """Busca ofertas no ML com estratégia melhorada"""
+    print("Iniciando busca no Mercado Livre...")
     ofertas = []
     
+    # URLs mais específicas de ofertas
     urls_ofertas = [
-        'https://www.amazon.com.br/deals?deals-widget=%257B%2522version%2522%253A1%252C%2522viewIndex%2522%253A0%252C%2522presetId%2522%253A%2522deals-collection-lightning-deals%2522%257D',
-        'https://www.amazon.com.br/gp/goldbox?ref_=nav_cs_gb',
+        'https://www.mercadolivre.com.br/ofertas',
+        'https://www.mercadolivre.com.br/ofertas?container_id=MLB779362-1',
+        'https://www.mercadolivre.com.br/ofertas?promotion_type=deal_of_the_day',
+        'https://lista.mercadolivre.com.br/eletronicos-audio-video/_Deal_do-dia',
+        'https://lista.mercadolivre.com.br/informatica/_Deal_hoje'
     ]
     
     for url in urls_ofertas:
-        try:
-            response = requests.get(url, headers=HEADERS, timeout=10)
-            if response.status_code == 200:
-                soup = BeautifulSoup(response.content, 'html.parser')
-                
-                # Buscar cards de ofertas
-                deals = soup.find_all(['div', 'span'], class_=lambda x: x and ('DealCard' in x or 'DealContent' in x))[:5]
-                
-                for deal in deals:
-                    try:
-                        # Procurar informações do produto
-                        titulo_elem = deal.find(['a', 'span'], class_=lambda x: x and 'DealTitle' in x)
-                        preco_elem = deal.find('span', class_=lambda x: x and 'DealPrice' in x)
-                        desconto_elem = deal.find('span', class_=lambda x: x and ('BadgeText' in x or 'discount' in x))
+        print(f"Buscando em: {url}")
+        response = fazer_requisicao(url)
+        
+        if response:
+            soup = BeautifulSoup(response.content, 'html.parser')
+            
+            # Estratégia 1: Buscar por diferentes tipos de containers de produtos
+            produtos = []
+            
+            # Tenta diferentes seletores
+            seletores = [
+                'div.andes-card',
+                'li.ui-search-layout__item',
+                'div.poly-card__content',
+                'div.promotion-item',
+                'article.poly-card',
+                'div[class*="promotion"]',
+                'div[class*="deal"]'
+            ]
+            
+            for seletor in seletores:
+                elementos = soup.select(seletor)
+                if elementos:
+                    produtos.extend(elementos[:3])
+                    print(f"Encontrados {len(elementos)} produtos com seletor: {seletor}")
+            
+            for produto in produtos[:5]:
+                try:
+                    # Extrair texto completo e buscar padrões
+                    texto_produto = produto.get_text(separator=' ', strip=True)
+                    
+                    # Buscar título
+                    titulo = None
+                    titulo_elem = produto.find(['h2', 'h3', 'p', 'span'], class_=re.compile('title|name', re.I))
+                    if titulo_elem:
+                        titulo = titulo_elem.get_text(strip=True)
+                    elif 'R$' in texto_produto:
+                        # Pegar texto antes do preço como título
+                        titulo = texto_produto.split('R$')[0].strip()[:100]
+                    
+                    # Buscar preço
+                    preco_match = re.search(r'R\$\s*([\d.,]+)', texto_produto)
+                    preco = preco_match.group(0) if preco_match else None
+                    
+                    # Buscar desconto
+                    desconto_match = re.search(r'(\d+)%\s*OFF', texto_produto, re.I)
+                    if not desconto_match:
+                        desconto_match = re.search(r'(\d+)%', texto_produto)
+                    desconto = f"{desconto_match.group(1)}% OFF" if desconto_match else None
+                    
+                    # Buscar link
+                    link_elem = produto.find('a', href=True)
+                    link = link_elem['href'] if link_elem else None
+                    if link and not link.startswith('http'):
+                        link = f"https://www.mercadolivre.com.br{link}"
+                    
+                    # Adicionar se tiver informações mínimas
+                    if titulo and preco and link:
+                        ofertas.append({
+                            'titulo': titulo[:100],
+                            'preco_atual': preco,
+                            'desconto': desconto or 'Oferta Especial',
+                            'link': link.split('?')[0] if '?' in link else link,
+                            'loja': 'Mercado Livre',
+                            'categoria': 'Ofertas do Dia'
+                        })
+                        print(f"Oferta encontrada: {titulo[:50]}...")
                         
-                        if titulo_elem:
-                            titulo = titulo_elem.text.strip() if hasattr(titulo_elem, 'text') else 'Produto Amazon'
-                            
-                            # Tentar extrair ASIN do link
-                            link_elem = deal.find('a', href=True)
-                            if link_elem and '/dp/' in link_elem['href']:
-                                asin = link_elem['href'].split('/dp/')[1].split('/')[0].split('?')[0]
-                                link_afiliado = f"https://www.amazon.com.br/dp/{asin}?tag={AMAZON_AFFILIATE_TAG}"
-                            else:
-                                link_afiliado = f"https://www.amazon.com.br/deals?tag={AMAZON_AFFILIATE_TAG}"
-                            
-                            preco = preco_elem.text.strip() if preco_elem else "Ver na Amazon"
-                            desconto = desconto_elem.text.strip() if desconto_elem else "Oferta Especial"
-                            
-                            ofertas.append({
-                                'titulo': titulo[:100],
-                                'preco_atual': preco,
-                                'desconto': desconto,
-                                'link': link_afiliado,
-                                'loja': 'Amazon',
-                                'categoria': 'Ofertas do Dia',
-                                'tem_afiliado': True
-                            })
-                    except Exception as e:
-                        continue
+                except Exception as e:
+                    continue
             
-            time.sleep(random.uniform(2, 4))
-            
-        except Exception as e:
-            print(f"Erro ao buscar ofertas Amazon: {e}")
+        time.sleep(random.uniform(3, 6))
     
-    return ofertas[:8]
+    print(f"Total de ofertas ML encontradas: {len(ofertas)}")
+    return ofertas[:10]
 
-async def criar_relatorio_ofertas(ofertas_ml, ofertas_amazon):
-    """Cria um relatório formatado das ofertas encontradas"""
+async def buscar_ofertas_amazon_melhorado():
+    """Busca ofertas na Amazon com estratégia melhorada"""
+    print("Iniciando busca na Amazon...")
+    ofertas = []
     
+    # URLs específicas de categorias com ofertas
+    urls_amazon = [
+        'https://www.amazon.com.br/deals',
+        'https://www.amazon.com.br/gp/goldbox',
+        'https://www.amazon.com.br/b?node=17877554011',  # Eletrônicos em oferta
+        'https://www.amazon.com.br/b?node=16339926011',  # Computadores e Informática
+        'https://www.amazon.com.br/s?bbn=16209062011&rh=n%3A16209062011%2Cp_n_deal_type%3A23565886011',  # Ofertas relâmpago
+    ]
+    
+    for url in urls_amazon:
+        print(f"Buscando em: {url}")
+        response = fazer_requisicao(url)
+        
+        if response:
+            soup = BeautifulSoup(response.content, 'html.parser')
+            
+            # Buscar produtos com diferentes seletores
+            produtos = []
+            
+            seletores = [
+                'div[data-testid="deal-card"]',
+                'div.s-result-item',
+                'div[class*="deal"]',
+                'div.octopus-pc-card',
+                'div.a-section.octopus-pc-item',
+                'div[data-asin]',
+                'div.sg-col-inner'
+            ]
+            
+            for seletor in seletores:
+                elementos = soup.select(seletor)
+                if elementos:
+                    produtos.extend(elementos[:3])
+                    print(f"Encontrados {len(elementos)} produtos Amazon com: {seletor}")
+            
+            for produto in produtos[:5]:
+                try:
+                    texto_produto = produto.get_text(separator=' ', strip=True)
+                    
+                    # Extrair ASIN se disponível
+                    asin = produto.get('data-asin')
+                    
+                    # Buscar título
+                    titulo_elem = produto.find(['h2', 'span'], class_=re.compile('a-size-base|a-size-mini|DealTitle', re.I))
+                    titulo = titulo_elem.get_text(strip=True) if titulo_elem else texto_produto[:100]
+                    
+                    # Buscar preço
+                    preco_elem = produto.find('span', class_=re.compile('a-price|price', re.I))
+                    if preco_elem:
+                        preco = preco_elem.get_text(strip=True)
+                    else:
+                        preco_match = re.search(r'R\$\s*([\d.,]+)', texto_produto)
+                        preco = preco_match.group(0) if preco_match else "Ver preço"
+                    
+                    # Buscar desconto
+                    desconto_elem = produto.find('span', class_=re.compile('savingsPercentage|pct-off|badge', re.I))
+                    if desconto_elem:
+                        desconto = desconto_elem.get_text(strip=True)
+                    else:
+                        desconto_match = re.search(r'(\d+)%', texto_produto)
+                        desconto = f"{desconto_match.group(1)}% OFF" if desconto_match else "Oferta"
+                    
+                    # Criar link de afiliado
+                    if asin:
+                        link = f"https://www.amazon.com.br/dp/{asin}?tag={AMAZON_AFFILIATE_TAG}"
+                    else:
+                        link_elem = produto.find('a', href=True)
+                        if link_elem and '/dp/' in link_elem['href']:
+                            asin = link_elem['href'].split('/dp/')[1].split('/')[0]
+                            link = f"https://www.amazon.com.br/dp/{asin}?tag={AMAZON_AFFILIATE_TAG}"
+                        else:
+                            link = f"https://www.amazon.com.br/deals?tag={AMAZON_AFFILIATE_TAG}"
+                    
+                    if titulo and link:
+                        ofertas.append({
+                            'titulo': titulo[:100],
+                            'preco_atual': preco,
+                            'desconto': desconto,
+                            'link': link,
+                            'loja': 'Amazon',
+                            'categoria': 'Ofertas Especiais',
+                            'tem_afiliado': True
+                        })
+                        print(f"Oferta Amazon encontrada: {titulo[:50]}...")
+                        
+                except Exception as e:
+                    continue
+            
+        time.sleep(random.uniform(3, 6))
+    
+    print(f"Total de ofertas Amazon encontradas: {len(ofertas)}")
+    return ofertas[:10]
+
+async def criar_relatorio_melhorado(ofertas_ml, ofertas_amazon):
+    """Cria relatório detalhado com informações de debug"""
     timestamp = datetime.now().strftime("%d/%m/%Y às %H:%M")
     
     relatorio = f"""
-📊 **RELATÓRIO DE OFERTAS**
+📊 **RELATÓRIO DE OFERTAS - SISTEMA V2**
 📅 {timestamp}
 
-Encontrei {len(ofertas_ml) + len(ofertas_amazon)} ofertas interessantes para avaliação.
+🔍 **Resumo da Busca:**
+- Ofertas Mercado Livre: {len(ofertas_ml)}
+- Ofertas Amazon: {len(ofertas_amazon)}
+- Total encontrado: {len(ofertas_ml) + len(ofertas_amazon)}
 
 {'='*30}
 """
     
     if ofertas_ml:
-        relatorio += "\n🛍️ **MERCADO LIVRE** (Requer geração manual de links)\n"
-        relatorio += "⚠️ *Para publicar: Gere o link de afiliado no painel do ML*\n\n"
+        relatorio += "\n🛍️ **MERCADO LIVRE**\n"
+        relatorio += "⚠️ *Gere links de afiliado no painel ML*\n\n"
         
-        for i, oferta in enumerate(ofertas_ml[:5], 1):
+        for i, oferta in enumerate(ofertas_ml[:7], 1):
             relatorio += f"""
-**{i}. {oferta['titulo']}**
-💰 Preço: {oferta['preco_atual']} (era {oferta.get('preco_original', 'N/A')})
-🏷️ Desconto: {oferta['desconto']}
-📂 Categoria: {oferta['categoria']}
-🔗 Link original: {oferta['link']}
+📌 **{i}. {oferta['titulo']}**
+💰 {oferta['preco_atual']}
+🏷️ {oferta['desconto']}
+🔗 Link: `{oferta['link']}`
 
-➡️ *Ação necessária:* Acessar painel ML → Gerar link afiliado → Publicar no canal
-{'-'*25}
 """
+    else:
+        relatorio += "\n❌ Nenhuma oferta do ML capturada\n"
     
     if ofertas_amazon:
-        relatorio += "\n\n📦 **AMAZON** (Links de afiliado já preparados)\n"
-        relatorio += "✅ *Prontos para publicação direta*\n\n"
+        relatorio += "\n\n📦 **AMAZON** ✅ Links prontos\n\n"
         
-        for i, oferta in enumerate(ofertas_amazon[:5], 1):
+        for i, oferta in enumerate(ofertas_amazon[:7], 1):
             relatorio += f"""
-**{i}. {oferta['titulo']}**
-💰 Preço: {oferta['preco_atual']}
+📌 **{i}. {oferta['titulo']}**
+💰 {oferta['preco_atual']}
 🏷️ {oferta['desconto']}
-📂 {oferta['categoria']}
-🔗 Link afiliado: {oferta['link']}
+🔗 Link Afiliado: `{oferta['link']}`
 
-✨ *Pronto para copiar e publicar no canal*
-{'-'*25}
 """
+    else:
+        relatorio += "\n❌ Nenhuma oferta Amazon capturada\n"
     
-    relatorio += f"""
-
-📝 **PRÓXIMOS PASSOS:**
-
-1️⃣ Avalie quais ofertas valem a pena divulgar
-2️⃣ Para produtos do ML: Gere os links no painel de afiliados
-3️⃣ Para produtos Amazon: Links já estão prontos
-4️⃣ Publique no canal com sua curadoria pessoal
-
-💡 *Dica:* Priorize produtos com desconto acima de 30% e boa reputação
+    if not ofertas_ml and not ofertas_amazon:
+        relatorio += """
+⚠️ **DIAGNÓSTICO:**
+- Sites podem estar bloqueando requisições
+- Estrutura HTML pode ter mudado
+- Considere usar APIs oficiais ou feeds RSS
+- Verifique os logs para mais detalhes
 """
     
     return relatorio
 
-async def obter_id_usuario():
-    """Função auxiliar para obter o ID do usuário - execute uma vez para descobrir seu ID"""
-    bot = telegram.Bot(token=TELEGRAM_TOKEN)
-    updates = await bot.get_updates()
-    if updates:
-        for update in updates:
-            if update.message:
-                print(f"User ID: {update.message.from_user.id}")
-                print(f"Username: {update.message.from_user.username}")
-                return update.message.from_user.id
-    return None
-
-async def enviar_relatorio_privado(relatorio):
-    """Envia o relatório de ofertas diretamente para você via mensagem privada"""
+async def enviar_relatorio(relatorio):
+    """Envia relatório via Telegram"""
     bot = telegram.Bot(token=TELEGRAM_TOKEN)
     
     try:
-        # Dividir mensagem se for muito longa
+        # Dividir mensagens longas
         if len(relatorio) > 4000:
-            partes = [relatorio[i:i+4000] for i in range(0, len(relatorio), 4000)]
+            partes = [relatorio[i:i+3900] for i in range(0, len(relatorio), 3900)]
             for parte in partes:
                 await bot.send_message(
                     chat_id=USER_ID,
@@ -242,49 +308,27 @@ async def enviar_relatorio_privado(relatorio):
                 parse_mode='Markdown',
                 disable_web_page_preview=True
             )
-        
-        print("Relatório enviado com sucesso!")
+        print("✅ Relatório enviado com sucesso!")
         return True
-        
     except Exception as e:
-        print(f"Erro ao enviar relatório: {e}")
+        print(f"❌ Erro ao enviar: {e}")
         return False
 
 async def main():
-    """Função principal do bot de notificações"""
-    print(f"Iniciando busca de ofertas - {datetime.now()}")
+    """Função principal com debug melhorado"""
+    print("="*50)
+    print(f"Iniciando busca - {datetime.now()}")
+    print("="*50)
     
-    # Buscar ofertas em ambas plataformas
-    print("Buscando ofertas no Mercado Livre...")
-    ofertas_ml = await buscar_ofertas_mercado_livre()
+    ofertas_ml = await buscar_ofertas_mercado_livre_melhorado()
+    ofertas_amazon = await buscar_ofertas_amazon_melhorado()
     
-    print("Buscando ofertas na Amazon...")
-    ofertas_amazon = await buscar_ofertas_amazon()
+    relatorio = await criar_relatorio_melhorado(ofertas_ml, ofertas_amazon)
+    await enviar_relatorio(relatorio)
     
-    # Criar relatório consolidado
-    if ofertas_ml or ofertas_amazon:
-        print(f"Total de ofertas encontradas: {len(ofertas_ml) + len(ofertas_amazon)}")
-        relatorio = await criar_relatorio_ofertas(ofertas_ml, ofertas_amazon)
-        
-        # Enviar relatório privado
-        await enviar_relatorio_privado(relatorio)
-    else:
-        print("Nenhuma oferta relevante encontrada nesta execução")
-        await enviar_relatorio_privado("⚠️ Nenhuma oferta com desconto significativo foi encontrada nesta busca.")
-    
+    print("="*50)
     print("Processo finalizado!")
-
-# Função especial para descobrir seu User ID
-async def descobrir_user_id():
-    """Execute esta função uma vez para descobrir seu ID no Telegram"""
-    user_id = await obter_id_usuario()
-    if user_id:
-        print(f"\n✅ Seu User ID é: {user_id}")
-        print("Adicione este ID nas configurações do GitHub como USER_ID")
-    else:
-        print("❌ Não foi possível obter o ID. Envie /start para seu bot primeiro")
+    print("="*50)
 
 if __name__ == "__main__":
-    # Se quiser descobrir seu ID, descomente a linha abaixo e comente a de main()
-    # asyncio.run(descobrir_user_id())
     asyncio.run(main())
